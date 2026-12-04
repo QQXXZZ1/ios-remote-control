@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Theos 构建产物
+ios/.theos/
+ios/obj/
+ios/packages/
+ios/.DS_Store
+
+# 系统
+.DS_Store
+Thumbs.db

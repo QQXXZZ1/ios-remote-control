@@ -1,0 +1,7 @@
+# 强制关键文件使用 LF 换行，避免 Windows CRLF 破坏 Linux 上的 Theos/dpkg 构建
+*.xm text eol=lf
+Makefile text eol=lf
+control text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.md text eol=lf

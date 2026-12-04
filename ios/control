@@ -1,0 +1,9 @@
+Package: com.example.iosremote
+Name: iOSRemote
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: LAN screen mirroring (and later remote control) for PC
+Maintainer: you
+Author: you
+Section: Tweaks
+Depends: ellekit, firmware (>= 15.0)

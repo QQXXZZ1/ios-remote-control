@@ -1,0 +1,228 @@
+// iOSRemote — 阶段一：单向投屏（屏幕采集 → H.264 编码 → TCP 推流）
+//
+// 注入进程：SpringBoard（rootless，Dopamine / ElleKit）
+// 说明：本文件为第一版实现，未经真机编译验证，需在 WSL2+Theos 下编译并反复迭代。
+// 关键私有 API：getScreenRenderingImage()（截取整屏，需在 SpringBoard 上下文调用）
+
+#import <UIKit/UIKit.h>
+#import <VideoToolbox/VideoToolbox.h>
+#import <CoreVideo/CoreVideo.h>
+#import <CoreMedia/CoreMedia.h>
+#import <sys/socket.h>
+#import <netinet/in.h>
+#import <arpa/inet.h>
+#import <unistd.h>
+#import <pthread.h>
+
+// MARK: - 全局状态
+
+static VTCompressionSessionRef g_vtSession = NULL;
+static int g_videoServerFd = -1;
+static int g_videoClientFd = -1;
+static volatile int g_running = 1;
+static NSData *g_sps = nil;
+static NSData *g_pps = nil;
+static int64_t g_frameIdx = 0;
+
+// MARK: - 工具函数
+
+static void sendAll(int fd, const void *buf, size_t len) {
+    if (fd < 0) return;
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, p + sent, len - sent, 0);
+        if (n <= 0) { close(fd); g_videoClientFd = -1; return; }
+        sent += (size_t)n;
+    }
+}
+
+// MARK: - 屏幕采集
+
+static CVPixelBufferRef captureScreen(void) {
+    UIImage *img = getScreenRenderingImage();  // 私有函数
+    if (!img) return NULL;
+
+    CGImageRef cg = img.CGImage;
+    size_t w = CGImageGetWidth(cg);
+    size_t h = CGImageGetHeight(cg);
+
+    CVPixelBufferRef pb = NULL;
+    CVReturn r = CVPixelBufferCreate(kCFAllocatorDefault, w, h,
+                                     kCVPixelFormatType_32BGRA, NULL, &pb);
+    if (r != kCVReturnSuccess) return NULL;
+
+    CVPixelBufferLockBaseAddress(pb, 0);
+    void *base = CVPixelBufferGetBaseAddress(pb);
+    size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(base, w, h, 8, bpr, cs,
+        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    if (ctx) {
+        CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
+        CGContextRelease(ctx);
+    }
+    CGColorSpaceRelease(cs);
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    return pb;
+}
+
+// MARK: - VideoToolbox 编码
+
+static void vtCallback(void *ctx, void *srcFrameRefCon, OSStatus status,
+                       VTEncodeInfoFlags infoFlags, CMSampleBufferRef sampleBuffer) {
+    if (status != noErr || !sampleBuffer) return;
+
+    // 判断是否关键帧
+    CFArrayRef attach = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, true);
+    bool keyframe = !CFDictionaryContainsValue(CFArrayGetValueAtIndex(attach, 0),
+                                               kCMSampleAttachmentKey_NotSync);
+
+    // 关键帧：提取 SPS/PPS，缓存起来，供新客户端接入时先发
+    if (keyframe) {
+        CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
+        const uint8_t *sps = NULL, *pps = NULL;
+        size_t spsLen = 0, ppsLen = 0, spsCnt = 0, ppsCnt = 0;
+        if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, &sps, &spsLen, &spsCnt, NULL) == noErr) {
+            g_sps = [NSData dataWithBytes:sps length:spsLen];
+        }
+        if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 1, &pps, &ppsLen, &ppsCnt, NULL) == noErr) {
+            g_pps = [NSData dataWithBytes:pps length:ppsLen];
+        }
+        // 新接入的客户端：先推 SPS/PPS 再推 IDR
+        if (g_sps && g_pps) {
+            const uint8_t sc[] = {0,0,0,1};
+            sendAll(g_videoClientFd, sc, 4); sendAll(g_videoClientFd, g_sps.bytes, g_sps.length);
+            sendAll(g_videoClientFd, sc, 4); sendAll(g_videoClientFd, g_pps.bytes, g_pps.length);
+        }
+    }
+
+    // 取出编码后数据（AVCC：4 字节长度前缀 + NAL），转 Annex-B 发送
+    CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sampleBuffer);
+    size_t total = 0;
+    if (!bb || CMBlockBufferGetDataLength(bb, &total) != kCMBlockBufferNoErr) return;
+    uint8_t *data = (uint8_t *)malloc(total);
+    if (!data) return;
+    if (CMBlockBufferCopyDataBytes(bb, 0, total, data) != kCMBlockBufferNoErr) { free(data); return; }
+
+    const uint8_t sc[] = {0,0,0,1};
+    size_t off = 0;
+    while (off + 4 <= total) {
+        uint32_t nalen = ((uint32_t)data[off] << 24) | ((uint32_t)data[off+1] << 16)
+                       | ((uint32_t)data[off+2] << 8) | (uint32_t)data[off+3];
+        off += 4;
+        if (off + nalen > total) break;
+        sendAll(g_videoClientFd, sc, 4);
+        sendAll(g_videoClientFd, data + off, nalen);
+        off += nalen;
+    }
+    free(data);
+}
+
+static void setupVT(int width, int height) {
+    if (g_vtSession) return;
+    VTCompressionSessionCreate(NULL, width, height, kCMVideoCodecType_H264,
+                               NULL, NULL, NULL, &vtCallback, NULL, &g_vtSession);
+    if (!g_vtSession) return;
+    VTSessionSetProperty(g_vtSession, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    VTSessionSetProperty(g_vtSession, kVTCompressionPropertyKey_ProfileLevel,
+                         kVTProfileLevel_H264_High_AutoLevel);
+    VTSessionSetProperty(g_vtSession, kVTCompressionPropertyKey_ExpectedFrameRate,
+                         (__bridge CFTypeRef)@30);
+    VTSessionSetProperty(g_vtSession, kVTCompressionPropertyKey_AverageBitRate,
+                         (__bridge CFTypeRef)@(8 * 1000 * 1000));
+    VTCompressionSessionPrepareToEncodeFrames(g_vtSession);
+}
+
+// MARK: - 视频推流线程（端口 61001）
+
+static void *videoLoop(void *arg) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return NULL;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(61001);
+    addr.sin_addr.s_addr = INADDR_ANY;
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, 1) < 0) {
+        close(fd); return NULL;
+    }
+    g_videoServerFd = fd;
+
+    while (g_running) {
+        // 阻塞等客户端；单客户端足够（局域网自用）
+        int client = accept(fd, NULL, NULL);
+        if (client < 0) continue;
+        g_videoClientFd = client;
+        // 首个关键帧后 vtCallback 会自动补发 SPS/PPS/IDR
+        while (g_running && g_videoClientFd == client) {
+            CVPixelBufferRef pb = captureScreen();
+            if (pb) {
+                if (!g_vtSession) {
+                    setupVT((int)CVPixelBufferGetWidth(pb), (int)CVPixelBufferGetHeight(pb));
+                }
+                if (g_vtSession) {
+                    CMTime pts = CMTimeMake(g_frameIdx++, 30);
+                    VTCompressionSessionEncodeFrame(g_vtSession, pb, pts, kCMTimeInvalid, NULL, NULL, NULL);
+                }
+                CVPixelBufferRelease(pb);
+            }
+            usleep(1000 * 1000 / 30);  // ~30fps
+        }
+    }
+    return NULL;
+}
+
+// MARK: - 控制通道（阶段二占位，端口 61000）
+
+static void *controlLoop(void *arg) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(61000);
+    addr.sin_addr.s_addr = INADDR_ANY;
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, 1) < 0) {
+        close(fd); return NULL;
+    }
+    while (g_running) {
+        int c = accept(fd, NULL, NULL);
+        if (c < 0) continue;
+        char buf[4096];
+        ssize_t n;
+        while (g_running && (n = recv(c, buf, sizeof(buf) - 1, 0)) > 0) {
+            buf[n] = '\0';
+            // TODO 阶段二：解析 JSON 指令，调用 IOHIDEvent 合成触摸
+            // 参考开源项目 simulatetouch（注入 backboardd，用 IOHIDEventSystemClient 注入事件）
+            NSLog(@"[iOSRemote] ctrl: %s", buf);
+        }
+        close(c);
+    }
+    close(fd);
+    return NULL;
+}
+
+// MARK: - 启动
+
+static void startServers(void) {
+    pthread_t t1, t2;
+    pthread_create(&t1, NULL, videoLoop, NULL);
+    pthread_create(&t2, NULL, controlLoop, NULL);
+}
+
+%hook SpringBoard
+- (void)applicationDidFinishLaunching:(id)application {
+    %orig;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            startServers();
+        });
+    });
+}
+%end

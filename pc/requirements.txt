@@ -1,0 +1,4 @@
+av
+PySide6
+numpy
+Pillow
