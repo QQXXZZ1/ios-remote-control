@@ -16,8 +16,8 @@
 #import <string.h>
 #import <dispatch/dispatch.h>
 
-// 私有 API 声明（SpringBoard 上下文可用）
-UIImage *getScreenRenderingImage(void);
+// 私有 API 声明（SpringBoard 上下文可用，C 符号需 extern "C" 避免 C++ name mangling）
+extern "C" UIImage *getScreenRenderingImage(void);
 
 // MARK: - 全局状态
 

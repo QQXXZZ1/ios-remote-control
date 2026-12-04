@@ -1,6 +1,6 @@
 # Theos rootless tweak for iOS 16 (Dopamine)
 TARGET := iphone:clang:16.5:15.0
-ARCHS := arm64 arm64e
+ARCHS := arm64
 INSTALL_TARGET_PROCESSES := SpringBoard
 
 # rootless：Dopamine 使用 rootless 布局，产物安装到 /var/jb

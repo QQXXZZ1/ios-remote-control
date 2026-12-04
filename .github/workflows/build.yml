@@ -51,6 +51,13 @@ jobs:
           make package > /tmp/build.log 2>&1
           code=$?
           cat /tmp/build.log
+          if [ $code -ne 0 ]; then
+            echo "::group::编译错误摘要"
+            grep -nE 'error:|Error|undefined|undeclared|cannot|No such|not found|fatal|is not a member' /tmp/build.log | head -30 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            echo "::endgroup::"
+          fi
           ls -la packages/ 2>&1 || true
           exit $code
 
