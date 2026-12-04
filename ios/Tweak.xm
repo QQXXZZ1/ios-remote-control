@@ -104,8 +104,8 @@ static void vtCallback(void *ctx, void *srcFrameRefCon, OSStatus status,
 
     // 取出编码后数据（AVCC：4 字节长度前缀 + NAL），转 Annex-B 发送
     CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sampleBuffer);
-    size_t total = 0;
-    if (!bb || CMBlockBufferGetDataLength(bb, &total) != kCMBlockBufferNoErr) return;
+    if (!bb) return;
+    size_t total = CMBlockBufferGetDataLength(bb);
     uint8_t *data = (uint8_t *)malloc(total);
     if (!data) return;
     if (CMBlockBufferCopyDataBytes(bb, 0, total, data) != kCMBlockBufferNoErr) { free(data); return; }
