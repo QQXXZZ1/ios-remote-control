@@ -13,5 +13,7 @@ TWEAK_NAME = iOSRemote
 iOSRemote_FILES = Tweak.xm
 iOSRemote_CFLAGS = -fobjc-arc -fobjc-arc-exceptions
 iOSRemote_FRAMEWORKS = UIKit CoreGraphics VideoToolbox CoreVideo CoreMedia ImageIO
+# 允许未定义的私有符号（getScreenRenderingImage 等），运行时由 dyld 解析
+iOSRemote_LDFLAGS = -Wl,-undefined,dynamic_lookup
 
 include $(THEOS_MAKE_PATH)/tweak.mk
