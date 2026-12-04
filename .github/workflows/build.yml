@@ -18,12 +18,17 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang git perl make curl unzip libdpkg-perl build-essential libplist-dev libssl-dev libxml2-dev zlib1g-dev
+          sudo apt-get install -y clang git perl make curl unzip libdpkg-perl build-essential libplist-dev libssl-dev libxml2-dev zlib1g-dev xz-utils libtinfo6
 
       - name: Install Theos
         run: |
           git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
           echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Install iOS toolchain
+        run: |
+          curl -sL https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz | tar -xJvf - -C "$HOME/theos/toolchain/"
+          ls -la "$HOME/theos/toolchain/linux/iphone/bin/"
 
       - name: Install iOS SDK
         run: |
