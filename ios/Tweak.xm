@@ -13,6 +13,7 @@
 #import <arpa/inet.h>
 #import <unistd.h>
 #import <pthread.h>
+#import <string.h>
 
 // MARK: - 全局状态
 
@@ -214,6 +215,9 @@ static void startServers(void) {
     pthread_create(&t1, NULL, videoLoop, NULL);
     pthread_create(&t2, NULL, controlLoop, NULL);
 }
+
+@interface SpringBoard : UIApplication
+@end
 
 %hook SpringBoard
 - (void)applicationDidFinishLaunching:(id)application {

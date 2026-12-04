@@ -44,9 +44,22 @@ jobs:
       - name: Build package
         run: |
           cd ios
+          echo "THEOS=$THEOS"
+          ls -la "$THEOS/sdks/" 2>&1 || echo "SDK 目录为空或不存在"
           make clean || true
-          make package
-          ls -la packages/
+          set +e
+          make package > /tmp/build.log 2>&1
+          code=$?
+          cat /tmp/build.log
+          ls -la packages/ 2>&1 || true
+          exit $code
+
+      - name: Upload build log (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: /tmp/build.log
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4
