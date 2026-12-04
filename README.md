@@ -18,7 +18,7 @@
 
 - iPhone：iOS 16，Dopamine（rootless）越狱
 - PC：Windows，Python 3.13（已确认本机存在）
-- 编译：**Gitee Go 云端编译**（无需本地 WSL/macOS），配置见 `.workflow/build.yml`
+- 编译：**GitHub Actions 云端编译**（无需本地 WSL/macOS），配置见 `.github/workflows/build.yml`
 
 ## 技术栈
 
@@ -81,7 +81,7 @@ pip install -r requirements.txt
 python client.py <iPhone的局域网IP>
 ```
 
-### iOS 端（Gitee Go 云端编译，见 `ios/README.md`）
+### iOS 端（GitHub Actions 云端编译，见 `ios/README.md`）
 
 编译产出 `.deb`，传到手机后用 Sileo 安装即可（无需 Apple 开发者账号）。
 
@@ -90,4 +90,4 @@ python client.py <iPhone的局域网IP>
 - `getScreenRenderingImage()` 需在 SpringBoard 进程上下文调用，注入点需真机验证。
 - 纯软件色彩转换（CGImage→CVPixelBuffer）有性能开销，首版可能 15–30fps；优化路径是直接取 layer 的 IOSurface。
 - 不同 iOS 16 小版本（16.0–16.5.1）私有 API 表现可能有差异，需按实际版本微调。
-- 编译在 Gitee Go 云端完成，theos 与 ldid 需从 GitHub 拉取（Gitee Go 构建机访问 GitHub 偶有不稳定，失败可重跑流水线）。
+- 编译在 GitHub Actions 云端完成，theos/sdks/ldid 均为同域拉取，网络稳定；首次约 3–5 分钟。
