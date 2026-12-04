@@ -14,6 +14,10 @@
 #import <unistd.h>
 #import <pthread.h>
 #import <string.h>
+#import <dispatch/dispatch.h>
+
+// 私有 API 声明（SpringBoard 上下文可用）
+UIImage *getScreenRenderingImage(void);
 
 // MARK: - 全局状态
 
@@ -76,8 +80,8 @@ static void vtCallback(void *ctx, void *srcFrameRefCon, OSStatus status,
 
     // 判断是否关键帧
     CFArrayRef attach = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, true);
-    bool keyframe = !CFDictionaryContainsValue(CFArrayGetValueAtIndex(attach, 0),
-                                               kCMSampleAttachmentKey_NotSync);
+    CFDictionaryRef att = (CFDictionaryRef)CFArrayGetValueAtIndex(attach, 0);
+    bool keyframe = !CFDictionaryContainsValue(att, kCMSampleAttachmentKey_NotSync);
 
     // 关键帧：提取 SPS/PPS，缓存起来，供新客户端接入时先发
     if (keyframe) {
@@ -216,17 +220,8 @@ static void startServers(void) {
     pthread_create(&t2, NULL, controlLoop, NULL);
 }
 
-@interface SpringBoard : UIApplication
-@end
-
-%hook SpringBoard
-- (void)applicationDidFinishLaunching:(id)application {
-    %orig;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            startServers();
-        });
+%ctor {
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        startServers();
     });
 }
-%end

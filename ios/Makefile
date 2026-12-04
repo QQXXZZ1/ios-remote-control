@@ -1,5 +1,5 @@
 # Theos rootless tweak for iOS 16 (Dopamine)
-TARGET := iphone:clang:latest:15.0
+TARGET := iphone:clang:16.4:15.0
 ARCHS := arm64 arm64e
 INSTALL_TARGET_PROCESSES := SpringBoard
 
