@@ -1,41 +1,36 @@
 // iOSRemote — 阶段一：单向投屏（屏幕采集 → H.264 编码 → TCP 推流）
 //
-// 注入进程：SpringBoard（rootless，Dopamine / ElleKit）
-// 说明：本文件为第一版实现，未经真机编译验证，需在 WSL2+Theos 下编译并反复迭代。
-// 关键私有 API：getScreenRenderingImage()（截取整屏，需在 SpringBoard 上下文调用）
+// 注入进程：backboardd（rootless，Dopamine / ElleKit）
+// 采集方式：IOMobileFramebuffer + IOSurface 直读硬件 framebuffer。
+//   backboardd 是图形后台服务，拥有 com.apple.private.graphics.framebuffer-read
+//   entitlement，可直接读主屏 framebuffer；SpringBoard 无此权限，其截图 Provider
+//   在正式加载下不稳定（实测 0 IDR 且导致 SpringBoard 被系统终止）。
 
 #import <UIKit/UIKit.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <CoreVideo/CoreVideo.h>
 #import <CoreMedia/CoreMedia.h>
+#import <IOSurface/IOSurface.h>
+#import <IOKit/IOKitLib.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
 #import <arpa/inet.h>
 #import <unistd.h>
 #import <pthread.h>
 #import <string.h>
-#import <dispatch/dispatch.h>
 #import <dlfcn.h>
-#import <objc/runtime.h>
 #import <stdio.h>
 
-// 私有 API：getScreenRenderingImage 是 SpringBoard 上下文导出的 C 符号。
-// 不能直接 extern 声明——那样 dlopen(RTLD_NOW) 时会因
-// "symbol not found in flat namespace '_getScreenRenderingImage'" 而拒绝加载整个 dylib。
-// 必须用 dlsym 在运行时惰性解析（查不到就返回 NULL，走截图 Provider 兜底）。
-
-typedef UIImage *(*GetScreenRenderingImageFn)(void);
-
-// 私有截图 Provider 类声明：仅用于编译期类型检查（运行时用 objc_getClass 取真实类），
-// 避免 performSelector 触发 -Warc-performSelector-leaks（Theos 默认 -Werror 会当错误）。
-@interface _SBMainScreenScreenshotProvider : NSObject
-- (UIImage *)captureScreenshot;
-@end
+// 私有 API：IOMobileFramebuffer（运行时 dlsym 解析，避免 dlopen 符号缺失被拒载）
+typedef struct __IOMobileFramebuffer *IOMobileFramebufferConnection;
+typedef kern_return_t IOMobileFramebufferReturn;
 
 // MARK: - 全局状态
 
-static GetScreenRenderingImageFn g_getScreenRenderingImage = NULL;
-static Class g_screenshotProviderClass = NULL;
+static void *g_iomfbHandle = NULL;
+static IOMobileFramebufferConnection g_fbConn = NULL;
+static IOSurfaceRef g_fbSurface = NULL;
+
 static VTCompressionSessionRef g_vtSession = NULL;
 static int g_videoServerFd = -1;
 static int g_videoClientFd = -1;
@@ -44,7 +39,7 @@ static NSData *g_sps = nil;
 static NSData *g_pps = nil;
 static int64_t g_frameIdx = 0;
 
-// 诊断日志前向声明（定义在文件末尾，供 videoLoop/controlLoop 使用）
+// 诊断日志前向声明（定义在文件末尾）
 static void diagWrite(const char *msg);
 
 // MARK: - 工具函数
@@ -60,50 +55,71 @@ static void sendAll(int fd, const void *buf, size_t len) {
     }
 }
 
-// MARK: - 屏幕采集
+// MARK: - framebuffer 采集（IOMobileFramebuffer + IOSurface）
 
-static UIImage *captureScreenImage(void) {
-    // 优先 getScreenRenderingImage（直接读屏，性能最好）
-    if (g_getScreenRenderingImage) {
-        UIImage *img = g_getScreenRenderingImage();
-        if (img) return img;
+static int initFramebuffer(void) {
+    if (g_fbSurface) return 0;
+
+    g_iomfbHandle = dlopen(
+        "/System/Library/PrivateFrameworks/IOMobileFramebuffer.framework/IOMobileFramebuffer",
+        RTLD_LAZY);
+    if (!g_iomfbHandle) {
+        diagWrite("fb: dlopen IOMobileFramebuffer failed");
+        return -1;
     }
-    // 兜底：系统截图 Provider（_SBMainScreenScreenshotProvider captureScreenshot）
-    if (g_screenshotProviderClass) {
-        _SBMainScreenScreenshotProvider *provider = [[g_screenshotProviderClass alloc] init];
-        if (provider && [provider respondsToSelector:@selector(captureScreenshot)]) {
-            UIImage *img = [provider captureScreenshot];
-            if (img) return img;
-        }
+
+    IOMobileFramebufferReturn (*GetMainDisplay)(IOMobileFramebufferConnection *) =
+        (IOMobileFramebufferReturn (*)(IOMobileFramebufferConnection *))
+            dlsym(g_iomfbHandle, "IOMobileFramebufferGetMainDisplay");
+    IOMobileFramebufferReturn (*GetLayerDefaultSurface)(IOMobileFramebufferConnection, int, IOSurfaceRef *) =
+        (IOMobileFramebufferReturn (*)(IOMobileFramebufferConnection, int, IOSurfaceRef *))
+            dlsym(g_iomfbHandle, "IOMobileFramebufferGetLayerDefaultSurface");
+
+    if (!GetMainDisplay || !GetLayerDefaultSurface) {
+        diagWrite("fb: dlsym GetMainDisplay/GetLayerDefaultSurface failed");
+        return -2;
     }
-    return NULL;
+
+    IOMobileFramebufferReturn r = GetMainDisplay(&g_fbConn);
+    if (r != 0 || !g_fbConn) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "fb: GetMainDisplay=%x", (unsigned)r);
+        diagWrite(buf);
+        return -3;
+    }
+
+    r = GetLayerDefaultSurface(g_fbConn, 0, &g_fbSurface);
+    if (r != 0 || !g_fbSurface) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "fb: GetLayerDefaultSurface=%x", (unsigned)r);
+        diagWrite(buf);
+        return -4;
+    }
+
+    char buf[192];
+    snprintf(buf, sizeof(buf), "fb: OK %ux%u bpr=%zu fmt=0x%x",
+             IOSurfaceGetWidth(g_fbSurface), IOSurfaceGetHeight(g_fbSurface),
+             IOSurfaceGetBytesPerRow(g_fbSurface), IOSurfaceGetPixelFormat(g_fbSurface));
+    diagWrite(buf);
+    return 0;
 }
 
 static CVPixelBufferRef captureScreen(void) {
-    UIImage *img = captureScreenImage();
-    if (!img) return NULL;
+    if (!g_fbSurface && initFramebuffer() != 0) return NULL;
 
-    CGImageRef cg = img.CGImage;
-    size_t w = CGImageGetWidth(cg);
-    size_t h = CGImageGetHeight(cg);
-
+    // 直接引用 framebuffer 的 IOSurface，避免逐帧 memcpy（framebuffer 为持久 surface）
     CVPixelBufferRef pb = NULL;
-    CVReturn r = CVPixelBufferCreate(kCFAllocatorDefault, w, h,
-                                     kCVPixelFormatType_32BGRA, NULL, &pb);
-    if (r != kCVReturnSuccess) return NULL;
-
-    CVPixelBufferLockBaseAddress(pb, 0);
-    void *base = CVPixelBufferGetBaseAddress(pb);
-    size_t bpr = CVPixelBufferGetBytesPerRow(pb);
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(base, w, h, 8, bpr, cs,
-        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-    if (ctx) {
-        CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
-        CGContextRelease(ctx);
+    CVReturn r = CVPixelBufferCreateWithIOSurface(NULL, g_fbSurface, NULL, &pb);
+    if (r != kCVReturnSuccess || !pb) {
+        // 降级：手动按 BGRA 封装 base address
+        uint32_t w = IOSurfaceGetWidth(g_fbSurface);
+        uint32_t h = IOSurfaceGetHeight(g_fbSurface);
+        void *base = IOSurfaceGetBaseAddress(g_fbSurface);
+        size_t bpr = IOSurfaceGetBytesPerRow(g_fbSurface);
+        if (!base) return NULL;
+        CVPixelBufferCreateWithBytes(NULL, w, h, kCVPixelFormatType_32BGRA,
+                                     base, bpr, NULL, NULL, NULL, &pb);
     }
-    CGColorSpaceRelease(cs);
-    CVPixelBufferUnlockBaseAddress(pb, 0);
     return pb;
 }
 
@@ -113,12 +129,10 @@ static void vtCallback(void *ctx, void *srcFrameRefCon, OSStatus status,
                        VTEncodeInfoFlags infoFlags, CMSampleBufferRef sampleBuffer) {
     if (status != noErr || !sampleBuffer) return;
 
-    // 判断是否关键帧
     CFArrayRef attach = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, true);
     CFDictionaryRef att = (CFDictionaryRef)CFArrayGetValueAtIndex(attach, 0);
     bool keyframe = !CFDictionaryContainsValue(att, kCMSampleAttachmentKey_NotSync);
 
-    // 关键帧：提取 SPS/PPS，缓存起来，供新客户端接入时先发
     if (keyframe) {
         CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
         const uint8_t *sps = NULL, *pps = NULL;
@@ -129,7 +143,6 @@ static void vtCallback(void *ctx, void *srcFrameRefCon, OSStatus status,
         if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 1, &pps, &ppsLen, &ppsCnt, NULL) == noErr) {
             g_pps = [NSData dataWithBytes:pps length:ppsLen];
         }
-        // 新接入的客户端：先推 SPS/PPS 再推 IDR
         if (g_sps && g_pps) {
             const uint8_t sc[] = {0,0,0,1};
             sendAll(g_videoClientFd, sc, 4); sendAll(g_videoClientFd, g_sps.bytes, g_sps.length);
@@ -137,7 +150,6 @@ static void vtCallback(void *ctx, void *srcFrameRefCon, OSStatus status,
         }
     }
 
-    // 取出编码后数据（AVCC：4 字节长度前缀 + NAL），转 Annex-B 发送
     CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sampleBuffer);
     if (!bb) return;
     size_t total = CMBlockBufferGetDataLength(bb);
@@ -168,18 +180,17 @@ static void setupVT(int width, int height) {
     VTSessionSetProperty(g_vtSession, kVTCompressionPropertyKey_ProfileLevel,
                          kVTProfileLevel_H264_High_AutoLevel);
     VTSessionSetProperty(g_vtSession, kVTCompressionPropertyKey_ExpectedFrameRate,
-                         (__bridge CFTypeRef)@30);
+                         (__bridge CFTypeRef)@15);
     VTSessionSetProperty(g_vtSession, kVTCompressionPropertyKey_AverageBitRate,
                          (__bridge CFTypeRef)@(8 * 1000 * 1000));
     VTCompressionSessionPrepareToEncodeFrames(g_vtSession);
+    diagWrite("vt: session created");
 }
 
 // MARK: - 视频推流线程（端口 61001）
 
 static void *videoLoop(void *arg) {
-    // 延迟启动：SpringBoard 启动早期（锁屏/初始化期间）截图 Provider 未就绪，
-    // 裸线程调用会触发系统保护导致 SpringBoard 被终止（无 crash log）。
-    // 等待数秒让 SpringBoard 完成初始化，再开始绑定端口。
+    // 延迟启动：backboardd 启动早期 framebuffer 尚未完全就绪，等待数秒
     sleep(5);
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -193,35 +204,32 @@ static void *videoLoop(void *arg) {
     addr.sin_port = htons(61001);
     addr.sin_addr.s_addr = INADDR_ANY;
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, 1) < 0) {
+        diagWrite("videoLoop: bind 61001 FAILED");
         close(fd); return NULL;
     }
     g_videoServerFd = fd;
     diagWrite("videoLoop: bind 61001 OK");
 
     while (g_running) {
-        // 阻塞等客户端；单客户端足够（局域网自用）
         int client = accept(fd, NULL, NULL);
         if (client < 0) continue;
         g_videoClientFd = client;
-        // 首个关键帧后 vtCallback 会自动补发 SPS/PPS/IDR
+        diagWrite("video: client connected");
         while (g_running && g_videoClientFd == client) {
-            // autoreleasepool：captureScreenshot 返回 autorelease 的 UIImage，
-            // 裸 pthread 线程没有顶层 pool，必须手动包裹，否则内存累积导致被系统杀
-            @autoreleasepool {
-                CVPixelBufferRef pb = captureScreen();
-                if (pb) {
-                    if (!g_vtSession) {
-                        setupVT((int)CVPixelBufferGetWidth(pb), (int)CVPixelBufferGetHeight(pb));
-                    }
-                    if (g_vtSession) {
-                        CMTime pts = CMTimeMake(g_frameIdx++, 15);
-                        VTCompressionSessionEncodeFrame(g_vtSession, pb, pts, kCMTimeInvalid, NULL, NULL, NULL);
-                    }
-                    CVPixelBufferRelease(pb);
+            CVPixelBufferRef pb = captureScreen();
+            if (pb) {
+                if (!g_vtSession) {
+                    setupVT((int)CVPixelBufferGetWidth(pb), (int)CVPixelBufferGetHeight(pb));
                 }
+                if (g_vtSession) {
+                    CMTime pts = CMTimeMake(g_frameIdx++, 15);
+                    VTCompressionSessionEncodeFrame(g_vtSession, pb, pts, kCMTimeInvalid, NULL, NULL, NULL);
+                }
+                CVPixelBufferRelease(pb);
             }
-            usleep(1000 * 1000 / 15);  // ~15fps，降低内存与 CPU 压力
+            usleep(1000 * 1000 / 15);  // ~15fps
         }
+        diagWrite("video: client disconnected");
     }
     return NULL;
 }
@@ -238,6 +246,7 @@ static void *controlLoop(void *arg) {
     addr.sin_port = htons(61000);
     addr.sin_addr.s_addr = INADDR_ANY;
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, 1) < 0) {
+        diagWrite("controlLoop: bind 61000 FAILED");
         close(fd); return NULL;
     }
     diagWrite("controlLoop: bind 61000 OK");
@@ -249,8 +258,7 @@ static void *controlLoop(void *arg) {
         while (g_running && (n = recv(c, buf, sizeof(buf) - 1, 0)) > 0) {
             buf[n] = '\0';
             // TODO 阶段二：解析 JSON 指令，调用 IOHIDEvent 合成触摸
-            // 参考开源项目 simulatetouch（注入 backboardd，用 IOHIDEventSystemClient 注入事件）
-            // 注意：绝不能在裸 pthread 线程里调用 NSLog/ObjC 运行时，arm64e 的 PAC 下会 SIGBUS 崩溃
+            // 注意：绝不能在裸 pthread 线程里调用 NSLog/ObjC，arm64e 的 PAC 下会 SIGBUS 崩溃
         }
         close(c);
     }
@@ -262,7 +270,7 @@ static void *controlLoop(void *arg) {
 
 // 诊断日志：纯 C 写文件，避免 ObjC/block 在 arm64e 下可能的 PAC 崩溃
 static void diagWrite(const char *msg) {
-    FILE *f = fopen("/var/jb/var/mobile/iosremote_diag.txt", "a");
+    FILE *f = fopen("/var/jb/var/tmp/iosremote_diag.txt", "a");
     if (f) {
         fprintf(f, "%s\n", msg);
         fclose(f);
@@ -279,21 +287,7 @@ static void startServers(void) {
 }
 
 %ctor {
-    diagWrite("ctor: start");
-
-    // 运行时惰性解析私有符号，避免 dlopen 因符号缺失被拒载
-    g_getScreenRenderingImage = (GetScreenRenderingImageFn)dlsym(RTLD_DEFAULT, "getScreenRenderingImage");
-    if (!g_getScreenRenderingImage) {
-        g_getScreenRenderingImage = (GetScreenRenderingImageFn)dlsym(RTLD_MAIN_ONLY, "getScreenRenderingImage");
-    }
-    g_screenshotProviderClass = objc_getClass("_SBMainScreenScreenshotProvider");
-
-    char buf[160];
-    snprintf(buf, sizeof(buf), "ctor: gsri=%p provider=%s",
-             (void *)g_getScreenRenderingImage, g_screenshotProviderClass ? "yes" : "no");
-    diagWrite(buf);
-
-    // 直接启动服务线程（pthread_create 非阻塞，无需 block/dispatch）
+    diagWrite("ctor: start (backboardd)");
     startServers();
     diagWrite("ctor: done");
 }
