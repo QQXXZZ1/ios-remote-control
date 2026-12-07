@@ -30,6 +30,13 @@
 - (UIImage *)captureScreenshot;
 @end
 
+// 锁屏管理类声明（用接口声明让编译器生成正确的 arm64e PAC 调用，
+// 避免 objc_msgSend 手动 cast 的 PAC 崩溃）
+@interface SBLockScreenManager : NSObject
++ (instancetype)sharedInstance;
+- (BOOL)isUILocked;
+@end
+
 // MARK: - 全局状态
 
 static Class g_screenshotProviderClass = NULL;
@@ -56,14 +63,13 @@ static void sendAll(int fd, const void *buf, size_t len) {
     }
 }
 
-// 锁屏检测：用 objc_msgSend 直接调用（避免 ARC/block，裸线程安全）
+// 锁屏检测：接口声明 + 普通 ObjC 消息发送（编译器正确处理 arm64e PAC）
 static BOOL isDeviceUnlocked(void) {
-    Class lockMgr = objc_getClass("SBLockScreenManager");
-    if (!lockMgr) return YES;
-    id mgr = ((id (*)(id, SEL))objc_msgSend)(lockMgr, sel_registerName("sharedInstance"));
+    Class cls = objc_getClass("SBLockScreenManager");
+    if (!cls) return YES;
+    SBLockScreenManager *mgr = [(SBLockScreenManager *)cls sharedInstance];
     if (!mgr) return YES;
-    BOOL locked = ((BOOL (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("isUILocked"));
-    return !locked;
+    return ![mgr isUILocked];
 }
 
 // MARK: - 屏幕采集（截图 Provider）
