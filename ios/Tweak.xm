@@ -19,6 +19,7 @@
 #import <string.h>
 #import <dlfcn.h>
 #import <stdio.h>
+#import <errno.h>
 
 // IOSurface：SDK 缺 IOSurface.h（半私有框架），手动声明类型与函数。
 // 函数符号由 IOSurface.framework 提供（Makefile 已链接）。
@@ -212,7 +213,10 @@ static void *videoLoop(void *arg) {
     addr.sin_port = htons(61001);
     addr.sin_addr.s_addr = INADDR_ANY;
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, 1) < 0) {
-        diagWrite("videoLoop: bind 61001 FAILED");
+        char buf[128];
+        snprintf(buf, sizeof(buf), "videoLoop: bind 61001 FAILED errno=%d (%s)",
+                 errno, strerror(errno));
+        diagWrite(buf);
         close(fd); return NULL;
     }
     g_videoServerFd = fd;
@@ -254,7 +258,10 @@ static void *controlLoop(void *arg) {
     addr.sin_port = htons(61000);
     addr.sin_addr.s_addr = INADDR_ANY;
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, 1) < 0) {
-        diagWrite("controlLoop: bind 61000 FAILED");
+        char buf[128];
+        snprintf(buf, sizeof(buf), "controlLoop: bind 61000 FAILED errno=%d (%s)",
+                 errno, strerror(errno));
+        diagWrite(buf);
         close(fd); return NULL;
     }
     diagWrite("controlLoop: bind 61000 OK");
@@ -276,12 +283,22 @@ static void *controlLoop(void *arg) {
 
 // MARK: - 启动
 
-// 诊断日志：纯 C 写文件，避免 ObjC/block 在 arm64e 下可能的 PAC 崩溃
+// 诊断日志：纯 C 写文件，避免 ObjC/block 在 arm64e 下可能的 PAC 崩溃。
+// backboardd 沙盒限制写路径，故同时尝试多个候选路径，哪个能写算哪个。
 static void diagWrite(const char *msg) {
-    FILE *f = fopen("/var/jb/var/tmp/iosremote_diag.txt", "a");
-    if (f) {
-        fprintf(f, "%s\n", msg);
-        fclose(f);
+    const char *paths[] = {
+        "/var/jb/var/mobile/iosremote_diag.txt",
+        "/var/jb/var/tmp/iosremote_diag.txt",
+        "/tmp/iosremote_diag.txt",
+        "/var/tmp/iosremote_diag.txt",
+        NULL
+    };
+    for (int i = 0; paths[i]; i++) {
+        FILE *f = fopen(paths[i], "a");
+        if (f) {
+            fprintf(f, "%s\n", msg);
+            fclose(f);
+        }
     }
 }
 
