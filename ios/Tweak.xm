@@ -313,12 +313,9 @@ static void startServers(void) {
                  g_screenshotProviderClass ? "yes" : "no");
         diagWrite(buf);
     }
-    {
-        char buf[96];
-        snprintf(buf, sizeof(buf), "ctor: isUnlocked=%s",
-                 isDeviceUnlocked() ? "yes" : "no");
-        diagWrite(buf);
-    }
+    // 注意：不要在 %ctor 里调用 SBLockScreenManager sharedInstance，
+    // 启动早期其内部 dispatch_once 初始化会抛 C++ 异常导致 SIGABRT。
+    // 锁屏检测放在 videoLoop（客户端连接后）延迟调用。
     startServers();
     diagWrite("ctor: done");
 }
