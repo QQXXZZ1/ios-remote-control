@@ -222,6 +222,14 @@ static void *videoLoop(void *arg) {
     g_videoServerFd = fd;
     diagWrite("videoLoop: bind 61001 OK");
 
+    // 诊断：立即测试 framebuffer 读取权限（关键验证点）
+    int fbr = initFramebuffer();
+    {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "fb: initFramebuffer result=%d", fbr);
+        diagWrite(buf);
+    }
+
     while (g_running) {
         int client = accept(fd, NULL, NULL);
         if (client < 0) continue;
