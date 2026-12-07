@@ -194,15 +194,21 @@ static void *videoLoop(void *arg) {
         g_videoClientFd = client;
         diagWrite("video: client connected");
 
+        int loopCount = 0, lockCount = 0, nilCount = 0;
         while (g_running && g_videoClientFd == client) {
+            loopCount++;
             // 锁屏时不采集（截图 Provider 在锁屏状态会异常）
-            if (!isDeviceUnlocked()) {
+            BOOL unlocked = isDeviceUnlocked();
+            if (!unlocked) {
+                lockCount++;
                 usleep(500 * 1000);  // 等 0.5 秒再查
                 continue;
             }
             @autoreleasepool {
                 CVPixelBufferRef pb = captureScreen();
-                if (pb) {
+                if (!pb) {
+                    nilCount++;
+                } else {
                     if (!g_vtSession) {
                         setupVT((int)CVPixelBufferGetWidth(pb), (int)CVPixelBufferGetHeight(pb));
                     }
@@ -212,6 +218,13 @@ static void *videoLoop(void *arg) {
                     }
                     CVPixelBufferRelease(pb);
                 }
+            }
+            // 每 30 次循环（约 2 秒）节流写诊断
+            if (loopCount % 30 == 0) {
+                char buf[128];
+                snprintf(buf, sizeof(buf), "video: loop=%d locked=%d nil=%d",
+                         loopCount, lockCount, nilCount);
+                diagWrite(buf);
             }
             usleep(1000 * 1000 / 15);  // ~15fps
         }
@@ -291,6 +304,12 @@ static void startServers(void) {
         char buf[96];
         snprintf(buf, sizeof(buf), "ctor: screenshotProvider=%s",
                  g_screenshotProviderClass ? "yes" : "no");
+        diagWrite(buf);
+    }
+    {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "ctor: isUnlocked=%s",
+                 isDeviceUnlocked() ? "yes" : "no");
         diagWrite(buf);
     }
     startServers();
