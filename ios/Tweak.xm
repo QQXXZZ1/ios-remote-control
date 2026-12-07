@@ -17,6 +17,7 @@
 #import <dispatch/dispatch.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
+#import <stdio.h>
 
 // 私有 API：getScreenRenderingImage 是 SpringBoard 上下文导出的 C 符号。
 // 不能直接 extern 声明——那样 dlopen(RTLD_NOW) 时会因
@@ -42,6 +43,9 @@ static volatile int g_running = 1;
 static NSData *g_sps = nil;
 static NSData *g_pps = nil;
 static int64_t g_frameIdx = 0;
+
+// 诊断日志前向声明（定义在文件末尾，供 videoLoop/controlLoop 使用）
+static void diagWrite(const char *msg);
 
 // MARK: - 工具函数
 
@@ -187,6 +191,7 @@ static void *videoLoop(void *arg) {
         close(fd); return NULL;
     }
     g_videoServerFd = fd;
+    diagWrite("videoLoop: bind 61001 OK");
 
     while (g_running) {
         // 阻塞等客户端；单客户端足够（局域网自用）
@@ -226,6 +231,7 @@ static void *controlLoop(void *arg) {
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, 1) < 0) {
         close(fd); return NULL;
     }
+    diagWrite("controlLoop: bind 61000 OK");
     while (g_running) {
         int c = accept(fd, NULL, NULL);
         if (c < 0) continue;
@@ -245,13 +251,27 @@ static void *controlLoop(void *arg) {
 
 // MARK: - 启动
 
+// 诊断日志：纯 C 写文件，避免 ObjC/block 在 arm64e 下可能的 PAC 崩溃
+static void diagWrite(const char *msg) {
+    FILE *f = fopen("/var/jb/var/mobile/iosremote_diag.txt", "a");
+    if (f) {
+        fprintf(f, "%s\n", msg);
+        fclose(f);
+    }
+}
+
 static void startServers(void) {
+    diagWrite("startServers: enter");
     pthread_t t1, t2;
     pthread_create(&t1, NULL, videoLoop, NULL);
+    diagWrite("startServers: videoLoop thread created");
     pthread_create(&t2, NULL, controlLoop, NULL);
+    diagWrite("startServers: controlLoop thread created");
 }
 
 %ctor {
+    diagWrite("ctor: start");
+
     // 运行时惰性解析私有符号，避免 dlopen 因符号缺失被拒载
     g_getScreenRenderingImage = (GetScreenRenderingImageFn)dlsym(RTLD_DEFAULT, "getScreenRenderingImage");
     if (!g_getScreenRenderingImage) {
@@ -259,17 +279,12 @@ static void startServers(void) {
     }
     g_screenshotProviderClass = objc_getClass("_SBMainScreenScreenshotProvider");
 
-    // 诊断：把符号解析结果落盘，方便 SSH 排查
-    @autoreleasepool {
-        NSString *diag = [NSString stringWithFormat:
-            @"getScreenRenderingImage=%p screenshotProvider=%s\n",
-            g_getScreenRenderingImage,
-            g_screenshotProviderClass ? "yes" : "no"];
-        [diag writeToFile:@"/var/jb/var/mobile/Documents/iosremote_diag.txt"
-              atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    }
+    char buf[160];
+    snprintf(buf, sizeof(buf), "ctor: gsri=%p provider=%s",
+             (void *)g_getScreenRenderingImage, g_screenshotProviderClass ? "yes" : "no");
+    diagWrite(buf);
 
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        startServers();
-    });
+    // 直接启动服务线程（pthread_create 非阻塞，无需 block/dispatch）
+    startServers();
+    diagWrite("ctor: done");
 }
