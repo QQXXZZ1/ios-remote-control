@@ -15,12 +15,20 @@
 #import <pthread.h>
 #import <string.h>
 #import <dispatch/dispatch.h>
+#import <dlfcn.h>
+#import <objc/runtime.h>
 
-// 私有 API 声明（SpringBoard 上下文可用，C 符号需 extern "C" 避免 C++ name mangling）
-extern "C" UIImage *getScreenRenderingImage(void);
+// 私有 API：getScreenRenderingImage 是 SpringBoard 上下文导出的 C 符号。
+// 不能直接 extern 声明——那样 dlopen(RTLD_NOW) 时会因
+// "symbol not found in flat namespace '_getScreenRenderingImage'" 而拒绝加载整个 dylib。
+// 必须用 dlsym 在运行时惰性解析（查不到就返回 NULL，走截图 Provider 兜底）。
+
+typedef UIImage *(*GetScreenRenderingImageFn)(void);
 
 // MARK: - 全局状态
 
+static GetScreenRenderingImageFn g_getScreenRenderingImage = NULL;
+static Class g_screenshotProviderClass = NULL;
 static VTCompressionSessionRef g_vtSession = NULL;
 static int g_videoServerFd = -1;
 static int g_videoClientFd = -1;
@@ -44,8 +52,26 @@ static void sendAll(int fd, const void *buf, size_t len) {
 
 // MARK: - 屏幕采集
 
+static UIImage *captureScreenImage(void) {
+    // 优先 getScreenRenderingImage（直接读屏，性能最好）
+    if (g_getScreenRenderingImage) {
+        UIImage *img = g_getScreenRenderingImage();
+        if (img) return img;
+    }
+    // 兜底：系统截图 Provider（_SBMainScreenScreenshotProvider captureScreenshot）
+    if (g_screenshotProviderClass) {
+        id provider = [[g_screenshotProviderClass alloc] init];
+        SEL sel = NSSelectorFromString(@"captureScreenshot");
+        if (provider && [provider respondsToSelector:sel]) {
+            UIImage *img = [provider performSelector:sel];
+            if (img) return img;
+        }
+    }
+    return NULL;
+}
+
 static CVPixelBufferRef captureScreen(void) {
-    UIImage *img = getScreenRenderingImage();  // 私有函数
+    UIImage *img = captureScreenImage();
     if (!img) return NULL;
 
     CGImageRef cg = img.CGImage;
@@ -221,6 +247,23 @@ static void startServers(void) {
 }
 
 %ctor {
+    // 运行时惰性解析私有符号，避免 dlopen 因符号缺失被拒载
+    g_getScreenRenderingImage = (GetScreenRenderingImageFn)dlsym(RTLD_DEFAULT, "getScreenRenderingImage");
+    if (!g_getScreenRenderingImage) {
+        g_getScreenRenderingImage = (GetScreenRenderingImageFn)dlsym(RTLD_MAIN_ONLY, "getScreenRenderingImage");
+    }
+    g_screenshotProviderClass = objc_getClass("_SBMainScreenScreenshotProvider");
+
+    // 诊断：把符号解析结果落盘，方便 SSH 排查
+    @autoreleasepool {
+        NSString *diag = [NSString stringWithFormat:
+            @"getScreenRenderingImage=%p screenshotProvider=%s\n",
+            g_getScreenRenderingImage,
+            g_screenshotProviderClass ? "yes" : "no"];
+        [diag writeToFile:@"/var/jb/var/mobile/Documents/iosremote_diag.txt"
+              atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         startServers();
     });
