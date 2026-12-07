@@ -63,13 +63,14 @@ static void sendAll(int fd, const void *buf, size_t len) {
     }
 }
 
-// 锁屏检测：接口声明 + 普通 ObjC 消息发送（编译器正确处理 arm64e PAC）
+// 锁屏检测：类方法 sharedInstance 用 objc_msgSend（返回 id 安全），
+// 实例方法 isUILocked 用接口声明（编译器生成正确的 arm64e PAC 调用）
 static BOOL isDeviceUnlocked(void) {
     Class cls = objc_getClass("SBLockScreenManager");
     if (!cls) return YES;
-    SBLockScreenManager *mgr = [(SBLockScreenManager *)cls sharedInstance];
+    id mgr = ((id (*)(id, SEL))objc_msgSend)(cls, sel_registerName("sharedInstance"));
     if (!mgr) return YES;
-    return ![mgr isUILocked];
+    return ![(SBLockScreenManager *)mgr isUILocked];
 }
 
 // MARK: - 屏幕采集（截图 Provider）
