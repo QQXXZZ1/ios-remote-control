@@ -10,7 +10,6 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <CoreVideo/CoreVideo.h>
 #import <CoreMedia/CoreMedia.h>
-#import <IOSurface/IOSurface.h>
 #import <IOKit/IOKitLib.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
@@ -20,6 +19,15 @@
 #import <string.h>
 #import <dlfcn.h>
 #import <stdio.h>
+
+// IOSurface：SDK 缺 IOSurface.h（半私有框架），手动声明类型与函数。
+// 函数符号由 IOSurface.framework 提供（Makefile 已链接）。
+typedef struct __IOSurface *IOSurfaceRef;
+size_t IOSurfaceGetWidth(IOSurfaceRef buffer);
+size_t IOSurfaceGetHeight(IOSurfaceRef buffer);
+size_t IOSurfaceGetBytesPerRow(IOSurfaceRef buffer);
+uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef buffer);
+void *IOSurfaceGetBaseAddress(IOSurfaceRef buffer);
 
 // 私有 API：IOMobileFramebuffer（运行时 dlsym 解析，避免 dlopen 符号缺失被拒载）
 typedef struct __IOMobileFramebuffer *IOMobileFramebufferConnection;
