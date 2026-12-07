@@ -105,7 +105,7 @@ static int initFramebuffer(void) {
     }
 
     char buf[192];
-    snprintf(buf, sizeof(buf), "fb: OK %ux%u bpr=%zu fmt=0x%x",
+    snprintf(buf, sizeof(buf), "fb: OK %zux%zu bpr=%zu fmt=0x%x",
              IOSurfaceGetWidth(g_fbSurface), IOSurfaceGetHeight(g_fbSurface),
              IOSurfaceGetBytesPerRow(g_fbSurface), IOSurfaceGetPixelFormat(g_fbSurface));
     diagWrite(buf);
