@@ -241,7 +241,7 @@ static void *controlLoop(void *arg) {
             buf[n] = '\0';
             // TODO 阶段二：解析 JSON 指令，调用 IOHIDEvent 合成触摸
             // 参考开源项目 simulatetouch（注入 backboardd，用 IOHIDEventSystemClient 注入事件）
-            NSLog(@"[iOSRemote] ctrl: %s", buf);
+            // 注意：绝不能在裸 pthread 线程里调用 NSLog/ObjC 运行时，arm64e 的 PAC 下会 SIGBUS 崩溃
         }
         close(c);
     }
