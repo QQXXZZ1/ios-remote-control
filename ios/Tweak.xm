@@ -25,6 +25,12 @@
 
 typedef UIImage *(*GetScreenRenderingImageFn)(void);
 
+// 私有截图 Provider 类声明：仅用于编译期类型检查（运行时用 objc_getClass 取真实类），
+// 避免 performSelector 触发 -Warc-performSelector-leaks（Theos 默认 -Werror 会当错误）。
+@interface _SBMainScreenScreenshotProvider : NSObject
+- (UIImage *)captureScreenshot;
+@end
+
 // MARK: - 全局状态
 
 static GetScreenRenderingImageFn g_getScreenRenderingImage = NULL;
@@ -60,10 +66,9 @@ static UIImage *captureScreenImage(void) {
     }
     // 兜底：系统截图 Provider（_SBMainScreenScreenshotProvider captureScreenshot）
     if (g_screenshotProviderClass) {
-        id provider = [[g_screenshotProviderClass alloc] init];
-        SEL sel = NSSelectorFromString(@"captureScreenshot");
-        if (provider && [provider respondsToSelector:sel]) {
-            UIImage *img = [provider performSelector:sel];
+        _SBMainScreenScreenshotProvider *provider = [[g_screenshotProviderClass alloc] init];
+        if (provider && [provider respondsToSelector:@selector(captureScreenshot)]) {
+            UIImage *img = [provider captureScreenshot];
             if (img) return img;
         }
     }
