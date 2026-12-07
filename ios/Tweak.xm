@@ -29,6 +29,7 @@ size_t IOSurfaceGetHeight(IOSurfaceRef buffer);
 size_t IOSurfaceGetBytesPerRow(IOSurfaceRef buffer);
 uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef buffer);
 void *IOSurfaceGetBaseAddress(IOSurfaceRef buffer);
+uint32_t IOSurfaceGetID(IOSurfaceRef buffer);
 
 // 私有 API：IOMobileFramebuffer（运行时 dlsym 解析，避免 dlopen 符号缺失被拒载）
 typedef struct __IOMobileFramebuffer *IOMobileFramebufferConnection;
@@ -106,9 +107,10 @@ static int initFramebuffer(void) {
     }
 
     char buf[192];
-    snprintf(buf, sizeof(buf), "fb: OK %zux%zu bpr=%zu fmt=0x%x",
+    snprintf(buf, sizeof(buf), "fb: OK %zux%zu bpr=%zu fmt=0x%x id=%u",
              IOSurfaceGetWidth(g_fbSurface), IOSurfaceGetHeight(g_fbSurface),
-             IOSurfaceGetBytesPerRow(g_fbSurface), IOSurfaceGetPixelFormat(g_fbSurface));
+             IOSurfaceGetBytesPerRow(g_fbSurface), IOSurfaceGetPixelFormat(g_fbSurface),
+             IOSurfaceGetID(g_fbSurface));
     diagWrite(buf);
     return 0;
 }
@@ -202,6 +204,14 @@ static void *videoLoop(void *arg) {
     // 延迟启动：backboardd 启动早期 framebuffer 尚未完全就绪，等待数秒
     sleep(5);
 
+    // 先测 framebuffer 读取权限（不依赖 socket，backboardd 沙盒禁 socket 也能测到）
+    {
+        int fbr = initFramebuffer();
+        char buf[64];
+        snprintf(buf, sizeof(buf), "fb: initFramebuffer result=%d", fbr);
+        diagWrite(buf);
+    }
+
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return NULL;
     int yes = 1;
@@ -221,14 +231,6 @@ static void *videoLoop(void *arg) {
     }
     g_videoServerFd = fd;
     diagWrite("videoLoop: bind 61001 OK");
-
-    // 诊断：立即测试 framebuffer 读取权限（关键验证点）
-    int fbr = initFramebuffer();
-    {
-        char buf[64];
-        snprintf(buf, sizeof(buf), "fb: initFramebuffer result=%d", fbr);
-        diagWrite(buf);
-    }
 
     while (g_running) {
         int client = accept(fd, NULL, NULL);
