@@ -177,6 +177,11 @@ static void setupVT(int width, int height) {
 // MARK: - 视频推流线程（端口 61001）
 
 static void *videoLoop(void *arg) {
+    // 延迟启动：SpringBoard 启动早期（锁屏/初始化期间）截图 Provider 未就绪，
+    // 裸线程调用会触发系统保护导致 SpringBoard 被终止（无 crash log）。
+    // 等待数秒让 SpringBoard 完成初始化，再开始绑定端口。
+    sleep(5);
+
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return NULL;
     int yes = 1;
@@ -200,18 +205,22 @@ static void *videoLoop(void *arg) {
         g_videoClientFd = client;
         // 首个关键帧后 vtCallback 会自动补发 SPS/PPS/IDR
         while (g_running && g_videoClientFd == client) {
-            CVPixelBufferRef pb = captureScreen();
-            if (pb) {
-                if (!g_vtSession) {
-                    setupVT((int)CVPixelBufferGetWidth(pb), (int)CVPixelBufferGetHeight(pb));
+            // autoreleasepool：captureScreenshot 返回 autorelease 的 UIImage，
+            // 裸 pthread 线程没有顶层 pool，必须手动包裹，否则内存累积导致被系统杀
+            @autoreleasepool {
+                CVPixelBufferRef pb = captureScreen();
+                if (pb) {
+                    if (!g_vtSession) {
+                        setupVT((int)CVPixelBufferGetWidth(pb), (int)CVPixelBufferGetHeight(pb));
+                    }
+                    if (g_vtSession) {
+                        CMTime pts = CMTimeMake(g_frameIdx++, 15);
+                        VTCompressionSessionEncodeFrame(g_vtSession, pb, pts, kCMTimeInvalid, NULL, NULL, NULL);
+                    }
+                    CVPixelBufferRelease(pb);
                 }
-                if (g_vtSession) {
-                    CMTime pts = CMTimeMake(g_frameIdx++, 30);
-                    VTCompressionSessionEncodeFrame(g_vtSession, pb, pts, kCMTimeInvalid, NULL, NULL, NULL);
-                }
-                CVPixelBufferRelease(pb);
             }
-            usleep(1000 * 1000 / 30);  // ~30fps
+            usleep(1000 * 1000 / 15);  // ~15fps，降低内存与 CPU 压力
         }
     }
     return NULL;
